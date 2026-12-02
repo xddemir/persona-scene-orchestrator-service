@@ -13,11 +13,16 @@ Without a persona_file, the persona is <personas>/<participant_id>.json. Each
 entry goes through the same pipeline as POST /scenes, so it ends in the same
 files and the same manifest entry.
 
-It can be stopped and started again at any point. A scene the manifest already
-has as "ok" in the wanted sky mode is skipped. A scene whose Slurm job was
-submitted but never seen to finish (the runner was killed, the SSH connection
-dropped) has that job's id in the manifest, and the next run waits for that
-job instead of submitting another. Anything else that is not "ok" is redone.
+It can be stopped and started again at any point. A finished scene (ok or
+fallback) is frozen and skipped: it is never built again, so a partner sees
+the very scene the participant saw. A scene whose Slurm job was submitted but
+never seen to finish (the runner was killed, the SSH connection dropped) has
+that job's id in the manifest, and the next run waits for that job instead of
+submitting another. A failed scene is redone.
+
+Development only: --force (or allow_overwrite in the config) lets frozen
+scenes be built again. Then only a scene the manifest has as "ok" in the
+wanted sky mode is skipped, and a fallback is tried again for its image.
 
 Exit status: 0 when every scene is ok, 1 when any is failed or fell back to
 the procedural sky, 2 when nothing was run.
@@ -36,7 +41,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from .clients.image_gen import SlurmImageGenClient
 from .config import ConfigError, load_config
-from .manifest import read_manifest, update_manifest
+from .manifest import SceneFrozen, is_frozen, read_manifest, update_manifest
 from .mapping import RuleSpecMapper
 from .models import MAX_SEED, SkyMode
 from .outputs import SCENE_ID_PATTERN
@@ -81,6 +86,7 @@ def run_batch(
     *,
     personas_dir: Path | None = None,
     sky_mode: SkyMode = "panorama",
+    allow_overwrite: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, str]:
     """Run each entry in turn; return scene_id -> ok | fallback | failed | skipped."""
@@ -90,6 +96,10 @@ def run_batch(
         mode = entry.sky_mode or sky_mode
 
         done = read_manifest(out_dir).get(scene_id, {})
+        if is_frozen(done) and not allow_overwrite:
+            results[scene_id] = SKIPPED
+            log(f"{scene_id}: already {done['status']}, frozen, skipped")
+            continue
         # Entries written before sky modes existed are panoramas.
         if done.get("status") == "ok" and done.get("sky_mode", "panorama") == mode:
             results[scene_id] = SKIPPED
@@ -105,10 +115,16 @@ def run_batch(
             log(f"{scene_id}: failed: {exc}")
             continue
 
-        outcome = pipeline.run(
-            raw, scene_id, entry.seed, mode,
-            on_progress=lambda message, scene_id=scene_id: log(f"{scene_id}: {message}"),
-        )
+        try:
+            outcome = pipeline.run(
+                raw, scene_id, entry.seed, mode,
+                on_progress=lambda message, scene_id=scene_id: log(f"{scene_id}: {message}"),
+            )
+        except SceneFrozen:
+            # Finished by someone else (e.g. the server) since the check above.
+            results[scene_id] = SKIPPED
+            log(f"{scene_id}: frozen, skipped")
+            continue
         results[scene_id] = outcome.status
         log(f"{scene_id}: {outcome.status}" + (f": {outcome.error}" if outcome.error else ""))
     return results
@@ -147,6 +163,11 @@ def main(argv: list[str] | None = None) -> int:
         help="for entries that don't set their own (default: panorama)",
     )
     parser.add_argument("--config", type=Path, default=None, help="instead of the default config")
+    parser.add_argument(
+        "--force", action="store_true",
+        help="development only: finished scenes are not frozen; a fallback or a scene "
+        "in another sky mode is built again",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -172,12 +193,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
 
     mapper = RuleSpecMapper(allow_candidates=config.places.allow_candidates)
+    allow_overwrite = args.force or config.allow_overwrite
     results = run_batch(
         entries,
-        ScenePipeline(client, config.out_dir, mapper=mapper),
+        ScenePipeline(client, config.out_dir, mapper=mapper, allow_overwrite=allow_overwrite),
         config.out_dir,
         personas_dir=args.personas,
         sky_mode=args.sky_mode,
+        allow_overwrite=allow_overwrite,
     )
     counts = Counter(results.values())
     print(", ".join(f"{n} {status}" for status, n in sorted(counts.items())) or "empty queue")

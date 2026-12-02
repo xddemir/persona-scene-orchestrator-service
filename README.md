@@ -131,10 +131,26 @@ the sun and the moon stand, the time of day, the light's colour and strength, fo
 `lighting` and `weather`, which both modes read; `procedural_sky` holds only what the sky shader
 needs on top.
 
+### Frozen scenes
+
+A scene that ended `ok` or `fallback` is frozen: it is never built again. A participant's scene is
+shown to them and again to their partner (see [Sessions](#sessions)), so both have to see the very
+same files. `POST /scenes` for it answers `409` and changes nothing, the batch runner skips it, and
+`GET /scenes` doesn't rebuild it. A `failed` scene is not frozen and can be made again.
+
+Its manifest entry records the SHA-256 of what Unity builds it from, `spec_sha256` (of
+`scene_spec.json`) and `sky_sha256` (of the skybox PNG; `null` for a procedural sky).
+
+For development only, `allow_overwrite: true` in the config lifts the freeze, and the batch
+runner and `study baseline` take `--force`. The [headset review](#checking-the-places-in-the-headset)
+scenes `place-<id>` are not study scenes and are always built again.
+
 ### When a scene is built again
 
-With `auto_create`, `GET /scenes/P01` builds the scene again, from `personas_dir/P01.json`, in
-these cases. Unity only has to ask: it waits while the scene is generating.
+Only with `allow_overwrite: true` (development); otherwise a finished scene is
+[frozen](#frozen-scenes) and only the `failed` rows below apply. With `auto_create`,
+`GET /scenes/P01` builds the scene again, from `personas_dir/P01.json`, in these cases. Unity only
+has to ask: it waits while the scene is generating.
 
 | What the manifest and `out/P01/` have | What the `GET` does |
 | --- | --- |
@@ -311,15 +327,80 @@ another participant's scene. One bad entry doesn't stop the rest.
 
 It can be stopped and started again at any point:
 
-- A scene already `ok` in the wanted sky mode is skipped.
+- A finished scene (`ok` or `fallback`) is [frozen](#frozen-scenes) and skipped. With `--force`
+  (development), only one `ok` in the wanted sky mode is skipped.
 - A skybox job that was submitted but never seen to finish (the runner was killed, or the SSH
   connection dropped) is recorded in the manifest as `slurm_job_id`. The next run waits for that
   job and fetches its image; it doesn't submit a second one.
-- Everything else that isn't `ok`, fallbacks included, is redone.
+- A `failed` scene is redone, and with `--force` a fallback too.
 
 If panoramas are wanted and the shared connection isn't open, nothing is run (exit status 2),
 since otherwise every scene would be written as a fallback. The exit status is 0 when every scene
 is `ok`, and 1 when any is `failed` or `fallback`.
+
+## Sessions
+
+Each participant sees three environments, one per condition, in an order of their own:
+
+| Condition | Scene | `scene_id` |
+| --- | --- | --- |
+| A | their own | the participant's id, e.g. `P01` |
+| B | their partner's | the partner's id, e.g. `P04` |
+| C | the baseline, the same for everyone | `baseline` |
+
+A session plan says which, in which order. It is a hand-writable JSON file,
+`study/sessions/<participant>.json` (`study_dir` in the config):
+
+```json
+{"participant": "P01", "partner": "P04", "order": "BAC",
+ "environments": [
+   {"label": "Environment 1", "condition": "B", "scene_id": "P04"},
+   {"label": "Environment 2", "condition": "A", "scene_id": "P01"},
+   {"label": "Environment 3", "condition": "C", "scene_id": "baseline"}]}
+```
+
+A plan is checked whenever it is read: exactly three environments, A, B and C once each and in
+the plan's `order`, A the participant's own scene, B the partner's (who is somebody else), C
+`baseline`. Unity asks for the plan, then fetches each scene with `GET /scenes/{scene_id}` and its
+files as before:
+
+```text
+GET /sessions/P01   → 200
+{"participant": "P01", "partner": "P04", "order": "BAC",
+ "environments": [
+   {"label": "Environment 1", "condition": "B", "scene_id": "P04",
+    "spec_sha256": "…", "sky_sha256": null},
+   {"label": "Environment 2", "condition": "A", "scene_id": "P01",
+    "spec_sha256": "…", "sky_sha256": "…"},
+   {"label": "Environment 3", "condition": "C", "scene_id": "baseline",
+    "spec_sha256": "…", "sky_sha256": null}]}
+```
+
+The hashes are the ones the manifest recorded when the scene was made, to check a download against
+(`sky_sha256` is `null` for a scene without an image). No plan is `404`; a plan whose scenes are not
+all generated is `409`, naming them; a plan that breaks the rules is `500`, saying how.
+
+The tools, all in [`study.py`](src/scene_orchestrator/study.py):
+
+```bash
+# The baseline: a neutral persona (all five traits 0.5) at a place named by hand. Which place is
+# still to be decided; the default is open_meadow. Frozen like any scene (--force: development).
+python -m scene_orchestrator.study baseline
+python -m scene_orchestrator.study baseline --place forest_lake --sky-mode procedural
+
+# A plan; an existing one is never overwritten.
+python -m scene_orchestrator.study session-plan P01 --partner P04 --order BAC
+
+# study/orders.csv: n slots, each of ABC ACB BAC BCA CAB CBA n/6 times, shuffled with the seed,
+# and an empty participant column to fill in as participants take the slots. Keep the seed.
+python -m scene_orchestrator.study orders --n 18 --seed 20261202
+
+# Records spec_sha256 / sky_sha256 for scenes made before they were kept (changes no file).
+python -m scene_orchestrator.study hashes
+```
+
+As with the batch runner, `baseline` in panorama mode needs the shared connection to Pegasus and
+runs nothing without it. `study/` is not in git: plans and the order list are study records.
 
 ## How a skybox is made
 
@@ -360,6 +441,9 @@ Its `places` block says whether places not yet checked in the headset may be use
 (`allow_candidates`). It is `true` while the places are being checked; set it to `false` for the
 study, so every participant is at a verified place. Without the block it is `false`.
 
+`study_dir` (default `study`) holds the [session plans](#sessions) and `orders.csv`.
+`allow_overwrite` (default `false`) lifts the [freeze](#frozen-scenes); development only.
+
 ## Output
 
 ```text
@@ -397,9 +481,10 @@ A test fails while the committed schema is out of date.
 
 | Route | Purpose |
 | --- | --- |
-| `POST /scenes` | `{persona_file \| persona, seed?, sky_mode?}` → `202` + `{scene_id, status}`; the whole pipeline in the background |
+| `POST /scenes` | `{persona_file \| persona, seed?, sky_mode?}` → `202` + `{scene_id, status}`; the whole pipeline in the background. `409` for a [frozen](#frozen-scenes) scene |
 | `GET /scenes/{participant_id}` | Everything for one participant: `queued` → `building_spec` → `generating_image` (panorama only) → `ready` \| `failed`, Slurm progress, persona, spec, files, error. With `auto_create`, builds the scene first if there is none, and [again](#when-a-scene-is-built-again) if its files are gone or its image can be made after all |
 | `GET /scenes/{participant_id}/files/{name}` | Download one file listed in `files`, e.g. the skybox PNG. Unlisted names get 404 |
+| `GET /sessions/{participant_id}` | The participant's [session plan](#sessions): three environments in order, each with its `scene_id` and hashes. `404` no plan, `409` scenes missing |
 | `POST /skyboxes` | `{prompt, seed, scene_id}` → `202` + job; generation runs in the background |
 | `GET /skyboxes/{id}` | `queued` → `generating_image` → `ready` \| `failed`, with progress, files or error |
 | `GET /health` | Version, and whether the shared connection to Pegasus is open |
@@ -505,7 +590,7 @@ Fetch again.
 | --- | --- |
 | Unity: "No scene for participant P01" | No scene, and no `P01.json` in `auto_create.personas_dir` to build one from (ids are case-sensitive). Add the persona, or do step 3 |
 | Unity: "Orchestrator not reachable. Using P01's files from an earlier fetch" | The server isn't running, so you're looking at old files. Do step 2 |
-| Unity: "ready, with Unity's own sky: the 360 image could not be made" | The image was wanted but couldn't be made, so the scene fell back to procedural; the Console warning says why. Fix that (usually the SSH connection), wait a minute, and Fetch again: the image is tried again |
+| Unity: "ready, with Unity's own sky: the 360 image could not be made" | The image was wanted but couldn't be made, so the scene fell back to procedural; the Console warning says why. Fix that (usually the SSH connection), wait a minute, and Fetch again: with `allow_overwrite: true` the image is tried again. Otherwise the scene is [frozen](#frozen-scenes); `batch --force` remakes it |
 | Console: `sky: none, the scene's own sky kept` | An old spec from before sky modes. Create the scene again (step 3) |
 | Pressing Play directly in `ExperimentScene` | Nothing is fetched; it shows the files of the last fetch |
 

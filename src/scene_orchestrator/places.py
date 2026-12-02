@@ -9,7 +9,8 @@ review builds each place's scene from a neutral persona (every trait 0.5)
 and seed 0, with the place forced and the procedural sky (no image, no
 Pegasus). Each goes through the same pipeline as a participant's scene, so it
 ends the same way: out/place-<id>/scene_spec.json and an "ok" entry in
-out/manifest.json. In Unity, type place-<id> as the participant number and
+out/manifest.json. Review scenes are not study scenes, so unlike those they
+are not frozen: each review builds them again. In Unity, type place-<id> as the participant number and
 press Fetch; GET /scenes/place-<id> answers with it. The server can be
 running meanwhile: it reads the manifest on every request.
 
@@ -44,7 +45,7 @@ def neutral_persona(participant_id: str) -> PersonaProfile:
     return PersonaProfile(participant_id=participant_id, source="stub", traits=Traits(**value))
 
 
-class _NeutralAdapter:
+class NeutralAdapter:
     """Stands in for the chatbot adapter: every review scene's persona is the
     neutral one, under the scene's id."""
 
@@ -63,7 +64,9 @@ def review(
     for place in places:
         mapper = RuleSpecMapper(allow_candidates=allow_candidates, place_id=place.id)
         # No image client: a procedural scene never asks for one.
-        pipeline = ScenePipeline(None, out_dir, adapter=_NeutralAdapter(), mapper=mapper)
+        pipeline = ScenePipeline(
+            None, out_dir, adapter=NeutralAdapter(), mapper=mapper, allow_overwrite=True
+        )
         outcomes[place.scene_id] = pipeline.run(
             {"participant_id": place.scene_id}, place.scene_id, REVIEW_SEED, "procedural"
         )

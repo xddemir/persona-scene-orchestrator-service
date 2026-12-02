@@ -24,11 +24,12 @@ from .. import __version__
 from ..adapters import ChatbotV2Adapter, PersonaAdapterError
 from ..clients.image_gen import SkyboxRequest, SlurmImageGenClient
 from ..config import AppConfig, load_config
-from ..manifest import read_manifest
+from ..manifest import SceneFrozen, check_not_frozen, read_manifest
 from ..mapping import RuleSpecMapper
 from ..models import SceneSpec
 from ..outputs import relative_to_out, scene_dir, scene_spec_path, seconds_since
 from ..pipeline import UNFINISHED, ScenePipeline, scene_id_for
+from ..sessions import BASELINE_ID, SessionError, read_plan, unready_scenes
 from .jobs import JobRunner, SkyboxJob
 from .models import (
     HealthResponse,
@@ -36,6 +37,8 @@ from .models import (
     SceneBody,
     SceneResponse,
     SceneStatus,
+    SessionEnvironment,
+    SessionResponse,
     SkyboxBody,
     SkyboxFiles,
     SkyboxJobResponse,
@@ -69,7 +72,10 @@ def create_app(
     runner = JobRunner(client, config.out_dir)
     adapter = ChatbotV2Adapter()
     mapper = RuleSpecMapper(allow_candidates=config.places.allow_candidates)
-    scenes = SceneRunner(ScenePipeline(client, config.out_dir, adapter=adapter, mapper=mapper))
+    scenes = SceneRunner(ScenePipeline(
+        client, config.out_dir, adapter=adapter, mapper=mapper,
+        allow_overwrite=config.allow_overwrite,
+    ))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -142,7 +148,18 @@ def create_app(
             scene_id = scene_id_for(adapter.participant_id(raw))
         except (PersonaAdapterError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc))
+        if scene_id == BASELINE_ID:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{BASELINE_ID!r} is the baseline scene, not a participant: "
+                "make it with python -m scene_orchestrator.study baseline",
+            )
 
+        try:
+            # A finished scene may already have been shown: it is never replaced.
+            check_not_frozen(config.out_dir, scene_id, allow_overwrite=config.allow_overwrite)
+        except SceneFrozen as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
         try:
             job = scenes.submit(SceneJob(scene_id, body.seed, raw, body.sky_mode))
         except SceneInProgress:
@@ -158,6 +175,10 @@ def create_app(
             return "its generation was cut short"
         if entry["status"] == "failed":
             return None  # the same persona would fail the same way
+        if not config.allow_overwrite:
+            # Frozen (ok or fallback): never built again, so a partner sees
+            # the very scene the participant saw.
+            return None
         if _files_missing(config.out_dir, scene_id, entry):
             return "its files are gone"
         if (
@@ -259,6 +280,53 @@ def create_app(
         if path.parent != folder or not path.is_file():
             raise HTTPException(status_code=404, detail=f"no file {name!r} for scene {scene_id!r}")
         return FileResponse(path)
+
+    # -- /sessions: which three scenes a participant sees ------------------
+
+    @app.get("/sessions/{participant_id}", response_model=SessionResponse)
+    def get_session(participant_id: str) -> SessionResponse:
+        """The participant's session plan (study/sessions/<id>.json): their
+        three environments in order, A their own scene, B their partner's, C
+        the baseline, each with the SHA-256 of its spec and sky as frozen.
+
+        Fetch each scene_id with GET /scenes/{scene_id} and its files. 404
+        when there is no plan; 409, naming them, while any of its scenes is not
+        generated yet; 500 for a plan that breaks the rules.
+        """
+        try:
+            plan = read_plan(config.study_dir, participant_id)
+        except SessionError as exc:
+            raise HTTPException(status_code=500, detail=f"invalid session plan: {exc}")
+        except ValueError:  # not a usable id, so it can have no plan
+            plan = None
+        if plan is None:
+            raise HTTPException(
+                status_code=404, detail=f"no session plan for participant {participant_id!r}"
+            )
+
+        manifest = read_manifest(config.out_dir)
+        missing = unready_scenes(plan, manifest)
+        if missing:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{participant_id}'s session is not ready, scenes missing: "
+                + "; ".join(missing),
+            )
+        return SessionResponse(
+            participant=plan.participant,
+            partner=plan.partner,
+            order=plan.order,
+            environments=[
+                SessionEnvironment(
+                    label=env.label,
+                    condition=env.condition,
+                    scene_id=env.scene_id,
+                    spec_sha256=manifest[env.scene_id]["spec_sha256"],
+                    sky_sha256=manifest[env.scene_id].get("sky_sha256"),
+                )
+                for env in plan.environments
+            ],
+        )
 
     # -- /skyboxes: one image from a hand-written prompt ------------------
 

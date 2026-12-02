@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -72,6 +72,32 @@ class SceneResponse(BaseModel):
     # Relative to out/<scene_id>/.
     files: list[str] = Field(default_factory=list)
     error: str | None = None
+
+
+# -- /sessions --------------------------------------------------------------
+
+
+class SessionEnvironment(BaseModel):
+    """One of the three scenes a participant sees, as the plan names it."""
+
+    label: str  # what the participant is told, e.g. "Environment 1"
+    # A their own scene, B their partner's, C the baseline.
+    condition: Literal["A", "B", "C"]
+    # Fetch it with GET /scenes/{scene_id} and its files.
+    scene_id: str
+    # SHA-256 of the files as frozen, from the manifest, to check a download
+    # against. sky_sha256 is null when the scene has no image (procedural sky).
+    spec_sha256: str
+    sky_sha256: str | None = None
+
+
+class SessionResponse(BaseModel):
+    """A participant's session plan, with every scene's hashes."""
+
+    participant: str
+    partner: str
+    order: str  # the conditions in the order they are seen, e.g. "BAC"
+    environments: list[SessionEnvironment]
 
 
 # -- /skyboxes --------------------------------------------------------------

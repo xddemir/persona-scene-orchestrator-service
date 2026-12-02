@@ -25,6 +25,15 @@ auto_create:
 places:
   allow_candidates: true
 
+# Session plans (sessions/<participant id>.json) and the order list
+# (orders.csv), written by python -m scene_orchestrator.study.
+study_dir: study
+
+# A finished scene is frozen: it is never built again, so a partner sees the
+# very scene the participant saw (POST /scenes answers 409). Development only:
+# true lets POST /scenes, the batch runner and auto_create replace it.
+allow_overwrite: false
+
 image_gen:
   # Each skybox is a Slurm job on Pegasus, submitted over the shared SSH
   # connection you open by hand in WSL and leave open (see README):

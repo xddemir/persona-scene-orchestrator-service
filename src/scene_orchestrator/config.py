@@ -93,6 +93,13 @@ class AppConfig(BaseModel):
     auto_create: AutoCreateConfig | None = None
     # Left out: only verified places.
     places: PlacesConfig = Field(default_factory=PlacesConfig)
+    # Holds sessions/<participant_id>.json (which three scenes a participant
+    # sees, in which order) and orders.csv. See sessions.py.
+    study_dir: Path = Path("study")
+    # Development only. A finished scene (ok or fallback) is frozen: POST
+    # /scenes answers 409, the batch runner skips it, and it is not rebuilt
+    # when Unity asks. True lets all of these replace it again.
+    allow_overwrite: bool = False
     image_gen: ImageGenConfig
 
 

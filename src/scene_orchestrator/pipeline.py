@@ -24,6 +24,10 @@ entry also records the Slurm job once it is submitted, and the next run of the
 scene picks the job up from there instead of submitting it again. Once the
 spec is built, the entry also records the mapper's provenance: the place, its
 status, the candidate flag and the hash of the list of places.
+
+A scene that ended ok or fallback is frozen (see manifest.py): run() refuses
+to build it again, before writing anything, unless the pipeline was made with
+allow_overwrite (development only, and the headset review of places).
 """
 
 from __future__ import annotations
@@ -35,12 +39,12 @@ from typing import Any, Callable
 
 from .adapters import ChatbotV2Adapter, PersonaAdapter
 from .clients.image_gen import SkyboxRequest, SlurmImageGenClient
-from .manifest import ManifestStatus, read_manifest, update_manifest
+from .manifest import SPEC_FILE, ManifestStatus, check_not_frozen, read_manifest, update_manifest
 from .mapping import PromptBuilder, RuleSpecMapper, SpecMapper, TemplatePromptBuilder, attach_prompt
 from .models import PersonaProfile, SceneSpec, SkyMode
 from .outputs import scene_spec_path, validate_scene_id, write_json
 
-SCENE_SPEC_FILE = "scene_spec.json"
+SCENE_SPEC_FILE = SPEC_FILE
 UNFINISHED = "generation started but did not finish"
 
 
@@ -105,12 +109,14 @@ class ScenePipeline:
         adapter: PersonaAdapter | None = None,
         mapper: SpecMapper | None = None,
         prompts: PromptBuilder | None = None,
+        allow_overwrite: bool = False,
     ) -> None:
         self._image_gen = image_gen
         self._out_dir = Path(out_dir)
         self._adapter = adapter or ChatbotV2Adapter()
         self._mapper = mapper or RuleSpecMapper()
         self._prompts = prompts or TemplatePromptBuilder()
+        self.allow_overwrite = allow_overwrite
 
     def run(
         self,
@@ -122,11 +128,14 @@ class ScenePipeline:
         on_progress: Callable[[str], None] | None = None,
         on_built: Callable[[PersonaProfile, SceneSpec], None] | None = None,
     ) -> SceneOutcome:
-        """Never raises: every outcome is returned and recorded in the manifest.
+        """Every outcome is returned and recorded in the manifest. The one
+        exception: SceneFrozen, raised before anything is written, for a
+        finished scene this pipeline may not overwrite.
 
         on_built receives the persona and spec as soon as they exist, so a
         caller can show them while the (slow) image is still being made.
         """
+        check_not_frozen(self._out_dir, scene_id, allow_overwrite=self.allow_overwrite)
         try:
             pending = _PendingJob.from_entry(read_manifest(self._out_dir).get(scene_id))
             # Carried over, so stopping again before the job is picked up

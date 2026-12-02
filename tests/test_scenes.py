@@ -79,7 +79,9 @@ def test_p01_scene_is_built_end_to_end(config, out_dir):
 
     # manifest.json
     entry = read_manifest(out_dir)["P01"]
-    assert list(entry) == ["status", "sky_mode", "files", "updated_at", "place"]
+    assert list(entry) == [
+        "status", "sky_mode", "files", "updated_at", "place", "spec_sha256", "sky_sha256"
+    ]
     assert entry["status"] == "ok"
     assert entry["sky_mode"] == "panorama"
     assert entry["files"] == scene["files"]
@@ -429,6 +431,12 @@ def _auto(config, sky_mode="procedural"):
     )
 
 
+def _dev(config, sky_mode="procedural"):
+    """auto_create with allow_overwrite: a finished scene is not frozen, so one
+    whose files are gone, or that fell back, is built again (development)."""
+    return _auto(config, sky_mode).model_copy(update={"allow_overwrite": True})
+
+
 def test_a_missing_scene_is_built_when_it_is_asked_for(config, out_dir):
     with _serve(_auto(config)) as client:
         scene = client.get("/scenes/P04").json()  # no POST before it
@@ -476,6 +484,8 @@ def test_a_missing_scene_whose_persona_wont_convert_is_failed(config):
 
 
 # -- a scene Unity asks for that can't be answered with what is on disk -----
+# Development only (allow_overwrite): in the study a finished scene is frozen,
+# see the frozen tests below.
 
 
 def _fetch(client, scene_id) -> dict:
@@ -497,7 +507,7 @@ def _much_later(out_dir, scene_id):
 
 @pytest.mark.parametrize("deleted", ["P04", "."])  # its folder, or all of out/
 def test_a_scene_whose_files_are_gone_is_built_again(config, out_dir, deleted):
-    with _serve(_auto(config)) as client:
+    with _serve(_dev(config)) as client:
         client.get("/scenes/P04")
         shutil.rmtree(out_dir / deleted)
 
@@ -509,7 +519,7 @@ def test_a_scene_whose_files_are_gone_is_built_again(config, out_dir, deleted):
 
 def test_a_scene_missing_only_its_image_is_built_again(config, out_dir):
     pegasus = FakePegasus()
-    with _serve(_auto(config, "panorama"), pegasus) as client:
+    with _serve(_dev(config, "panorama"), pegasus) as client:
         png = _fetch(client, "P04")["spec"]["skybox"]["uri"]
         (out_dir / "P04" / png).unlink()
 
@@ -523,12 +533,12 @@ def test_a_deleted_fallback_scene_comes_back_with_its_image(config, out_dir):
     """Made without the connection, its folder deleted from out/ (the manifest
     still lists it), asked for again with the connection open."""
     pegasus = FakePegasus(connected=False)
-    with _serve(_auto(config, "panorama"), pegasus) as client:
+    with _serve(_dev(config, "panorama"), pegasus) as client:
         assert _fetch(client, "P02")["spec"]["sky_mode"] == "procedural"
     shutil.rmtree(out_dir / "P02")
 
     pegasus.connected = True
-    with _serve(_auto(config, "panorama"), pegasus) as fresh:
+    with _serve(_dev(config, "panorama"), pegasus) as fresh:
         scene = _fetch(fresh, "P02")
         for name in scene["files"]:
             assert fresh.get(f"/scenes/P02/files/{name}").status_code == 200
@@ -541,7 +551,7 @@ def test_a_deleted_fallback_scene_comes_back_with_its_image(config, out_dir):
 
 def test_a_fallback_scene_gets_its_image_once_pegasus_can_be_reached(config, out_dir):
     pegasus = FakePegasus(connected=False)
-    with _serve(_auto(config, "panorama"), pegasus) as client:
+    with _serve(_dev(config, "panorama"), pegasus) as client:
         assert _fetch(client, "P04")["spec"]["sky_mode"] == "procedural"
         _much_later(out_dir, "P04")
         assert _fetch(client, "P04")["spec"]["sky_mode"] == "procedural"  # still no connection
@@ -560,10 +570,10 @@ def test_a_fallback_scene_gets_its_image_once_pegasus_can_be_reached(config, out
 
 
 def test_the_image_is_tried_again_after_a_restart_too(config, out_dir):
-    with _serve(_auto(config, "panorama"), FakePegasus(connected=False)) as client:
+    with _serve(_dev(config, "panorama"), FakePegasus(connected=False)) as client:
         _fetch(client, "P04")
     _much_later(out_dir, "P04")
-    with _serve(_auto(config, "panorama"), FakePegasus()) as fresh:
+    with _serve(_dev(config, "panorama"), FakePegasus()) as fresh:
         assert _fetch(fresh, "P04")["spec"]["sky_mode"] == "panorama"
 
 
@@ -571,7 +581,7 @@ def test_a_failed_attempt_is_not_repeated_by_the_next_question(config, out_dir):
     """Unity asks again every few seconds: after an attempt that failed, it has
     to get the fallback, not set off another attempt."""
     pegasus = FakePegasus(jobs=[("FAILED",)])  # reachable, but no job succeeds
-    with _serve(_auto(config, "panorama"), pegasus) as client:
+    with _serve(_dev(config, "panorama"), pegasus) as client:
         first = _fetch(client, "P04")
         again = _fetch(client, "P04")
         assert client.app.state.scenes.wait_idle()
@@ -588,7 +598,7 @@ def test_a_failed_attempt_is_not_repeated_by_the_next_question(config, out_dir):
 
 def test_the_image_is_tried_again_for_the_same_seed(config, out_dir):
     pegasus = FakePegasus(connected=False)
-    with _serve(_auto(config, "panorama"), pegasus) as client:
+    with _serve(_dev(config, "panorama"), pegasus) as client:
         _run(client, persona_file=_persona_file("P04"), seed=7)
         _much_later(out_dir, "P04")
         pegasus.connected = True
@@ -640,3 +650,89 @@ def test_without_auto_create_nothing_is_built_again(config, out_dir):
         scene = fresh.get("/scenes/P04").json()
     assert scene["spec"]["sky_mode"] == "procedural"
     assert pegasus.submitted == []
+
+
+# -- frozen: a finished scene is never built again ---------------------------
+
+
+def test_posting_a_finished_scene_again_is_409_and_changes_nothing(config, out_dir):
+    with _serve(config) as client:
+        _run(client, persona_file=_persona_file("P04"), sky_mode="procedural")
+        before = read_manifest(out_dir)["P04"]
+        spec = (out_dir / "P04" / "scene_spec.json").read_bytes()
+
+        response = client.post("/scenes", json={"persona_file": _persona_file("P04"), "seed": 7})
+        assert response.status_code == 409
+        assert "P04 already exists and is frozen" in response.json()["detail"]
+        assert "allow_overwrite" in response.json()["detail"]
+        assert client.get("/scenes/P04").json()["spec"]["seed"] == derive_seed("P04")
+    assert read_manifest(out_dir)["P04"] == before
+    assert (out_dir / "P04" / "scene_spec.json").read_bytes() == spec
+
+
+def test_a_fallback_scene_is_frozen_too(config, out_dir):
+    pegasus = FakePegasus(connected=False)
+    with _serve(config, pegasus) as client:
+        _run(client, persona_file=_persona_file("P04"))
+        pegasus.connected = True
+        response = client.post("/scenes", json={"persona_file": _persona_file("P04")})
+    assert response.status_code == 409
+    assert read_manifest(out_dir)["P04"]["status"] == "fallback"
+
+
+def test_a_failed_scene_is_not_frozen(config, out_dir):
+    with _serve(config) as client:
+        assert _run(client, persona_file=_persona_file("P03"))["status"] == "failed"
+        response = client.post("/scenes", json={"persona_file": _persona_file("P03")})
+    assert response.status_code == 202
+
+
+def test_with_allow_overwrite_a_finished_scene_can_be_posted_again(config, out_dir):
+    with _serve(config.model_copy(update={"allow_overwrite": True})) as client:
+        _run(client, persona_file=_persona_file("P04"), sky_mode="procedural")
+        scene = _run(client, persona_file=_persona_file("P04"), seed=7, sky_mode="procedural")
+    assert scene["spec"]["seed"] == 7
+
+
+def test_a_frozen_fallback_is_not_rebuilt_when_pegasus_can_be_reached(config, out_dir):
+    pegasus = FakePegasus(connected=False)
+    with _serve(_auto(config, "panorama"), pegasus) as client:
+        assert _fetch(client, "P04")["spec"]["sky_mode"] == "procedural"
+        before = read_manifest(out_dir)["P04"]
+        _much_later(out_dir, "P04")
+        pegasus.connected = True
+        assert _fetch(client, "P04")["spec"]["sky_mode"] == "procedural"
+    assert pegasus.submitted == []
+    assert read_manifest(out_dir)["P04"]["spec_sha256"] == before["spec_sha256"]
+
+
+def test_a_frozen_scene_whose_files_are_gone_is_not_rebuilt(config, out_dir):
+    with _serve(_auto(config)) as client:
+        client.get("/scenes/P04")
+        shutil.rmtree(out_dir / "P04")
+        client.get("/scenes/P04")
+        assert client.app.state.scenes.wait_idle()
+    assert not (out_dir / "P04").exists()
+
+
+def test_the_pipeline_itself_refuses_to_overwrite(out_dir):
+    from scene_orchestrator.manifest import SceneFrozen
+
+    pipeline = make_pipeline(make_client(FakePegasus()), out_dir)
+    assert pipeline.run(_raw("P04"), "P04", sky_mode="procedural").status == "ok"
+    before = read_manifest(out_dir)["P04"]
+    with pytest.raises(SceneFrozen):
+        pipeline.run(_raw("P04"), "P04", 7, "procedural")
+    assert read_manifest(out_dir)["P04"] == before
+
+
+def test_the_manifest_records_the_hashes_of_spec_and_sky(config, out_dir):
+    import hashlib
+
+    with _serve(config) as client:
+        scene = _run(client, persona_file=_persona_file("P01"))
+    entry = read_manifest(out_dir)["P01"]
+    spec = (out_dir / "P01" / "scene_spec.json").read_bytes()
+    assert entry["spec_sha256"] == hashlib.sha256(spec).hexdigest()
+    assert entry["sky_sha256"] == hashlib.sha256(PNG).hexdigest()
+    assert scene["files"][1].endswith(".png")

@@ -29,7 +29,10 @@ def _queue(*participants: str, **fields) -> list[QueueEntry]:
 def _batch(pegasus, out_dir, entries, **options) -> dict[str, str]:
     options.setdefault("personas_dir", FIXTURES)
     options.setdefault("log", lambda _: None)
-    return run_batch(entries, make_pipeline(make_client(pegasus), out_dir), out_dir, **options)
+    pipeline = make_pipeline(
+        make_client(pegasus), out_dir, allow_overwrite=options.get("allow_overwrite", False)
+    )
+    return run_batch(entries, pipeline, out_dir, **options)
 
 
 def _spec(out_dir: Path, scene_id: str) -> SceneSpec:
@@ -75,6 +78,8 @@ def test_a_procedural_batch_needs_no_pegasus(out_dir):
             "status": "ok", "sky_mode": "procedural", "files": ["scene_spec.json"],
             "updated_at": manifest[alias]["updated_at"],
             "place": manifest[alias]["place"],  # tests/test_places.py checks it
+            "spec_sha256": manifest[alias]["spec_sha256"],  # checked in test_study.py
+            "sky_sha256": None,  # no image
         }
 
 
@@ -129,13 +134,22 @@ def test_scenes_already_ok_are_skipped(out_dir):
     assert results == {"P01": "skipped", "P02": "ok"}
     assert len(pegasus.submitted) == 2  # one each, never a second for P01
     assert read_manifest(out_dir)["P01"] == before
-    assert "P01: already ok, skipped" in log
+    assert "P01: already ok, frozen, skipped" in log
 
 
-def test_ok_in_the_other_sky_mode_is_not_what_was_asked_for(out_dir):
+def test_a_finished_scene_is_frozen_whatever_the_sky_mode(out_dir):
     pegasus = FakePegasus()
     _batch(pegasus, out_dir, _queue("P01"), sky_mode="procedural")
-    assert _batch(pegasus, out_dir, _queue("P01")) == {"P01": "ok"}
+    before = read_manifest(out_dir)["P01"]
+    assert _batch(pegasus, out_dir, _queue("P01")) == {"P01": "skipped"}
+    assert read_manifest(out_dir)["P01"] == before
+    assert pegasus.submitted == []
+
+
+def test_ok_in_the_other_sky_mode_is_not_what_was_asked_for_when_forced(out_dir):
+    pegasus = FakePegasus()
+    _batch(pegasus, out_dir, _queue("P01"), sky_mode="procedural")
+    assert _batch(pegasus, out_dir, _queue("P01"), allow_overwrite=True) == {"P01": "ok"}
     assert _spec(out_dir, "P01").sky_mode == "panorama"
     assert len(pegasus.submitted) == 1
 
@@ -148,9 +162,17 @@ def test_an_entry_from_before_sky_modes_counts_as_a_panorama(out_dir):
     assert _batch(FakePegasus(), out_dir, _queue("P01")) == {"P01": "skipped"}
 
 
-def test_failed_and_fallback_scenes_are_redone(out_dir):
+def test_a_fallback_scene_is_frozen_too(out_dir):
     assert _batch(FakePegasus(jobs=[("FAILED",)]), out_dir, _queue("P01")) == {"P01": "fallback"}
-    assert _batch(FakePegasus(), out_dir, _queue("P01")) == {"P01": "ok"}
+    pegasus = FakePegasus()
+    assert _batch(pegasus, out_dir, _queue("P01")) == {"P01": "skipped"}
+    assert pegasus.submitted == []
+    assert read_manifest(out_dir)["P01"]["status"] == "fallback"
+
+
+def test_failed_and_fallback_scenes_are_redone_when_forced(out_dir):
+    assert _batch(FakePegasus(jobs=[("FAILED",)]), out_dir, _queue("P01")) == {"P01": "fallback"}
+    assert _batch(FakePegasus(), out_dir, _queue("P01"), allow_overwrite=True) == {"P01": "ok"}
     assert _spec(out_dir, "P01").sky_mode == "panorama"
     assert "error" not in read_manifest(out_dir)["P01"]
 
@@ -189,6 +211,7 @@ def test_a_runner_killed_mid_job_picks_the_job_up_instead_of_resubmitting(out_di
 
 
 def test_a_job_outliving_a_lost_connection_is_picked_up_next_time(out_dir):
+    """With --force: a fallback is frozen otherwise."""
     pegasus = FakePegasus(jobs=[("RUNNING", "COMPLETED")], lose_connection=True)
     assert _batch(pegasus, out_dir, _queue("P01")) == {"P01": "fallback"}
 
@@ -199,11 +222,11 @@ def test_a_job_outliving_a_lost_connection_is_picked_up_next_time(out_dir):
 
     # Still no connection: the job must not be forgotten.
     pegasus.lose_connection = False
-    assert _batch(pegasus, out_dir, _queue("P01")) == {"P01": "fallback"}
+    assert _batch(pegasus, out_dir, _queue("P01"), allow_overwrite=True) == {"P01": "fallback"}
     assert read_manifest(out_dir)["P01"]["slurm_job_id"] == "123456"
 
     pegasus.connected = True
-    assert _batch(pegasus, out_dir, _queue("P01")) == {"P01": "ok"}
+    assert _batch(pegasus, out_dir, _queue("P01"), allow_overwrite=True) == {"P01": "ok"}
     assert len(pegasus.submitted) == 1
     assert _spec(out_dir, "P01").sky_mode == "panorama"
     assert _spec(out_dir, "P01").skybox.uri == f"skybox_{derive_seed('P01')}.png"
@@ -214,7 +237,7 @@ def test_a_job_for_another_seed_is_not_picked_up(out_dir):
     _batch(pegasus, out_dir, _queue("P01"))
     pegasus.lose_connection, pegasus.connected = False, True
 
-    assert _batch(pegasus, out_dir, _queue("P01", seed=7)) == {"P01": "ok"}
+    assert _batch(pegasus, out_dir, _queue("P01", seed=7), allow_overwrite=True) == {"P01": "ok"}
     assert len(pegasus.submitted) == 2  # the old job would be another image
     assert _spec(out_dir, "P01").skybox.uri == "skybox_7.png"
 
@@ -281,6 +304,10 @@ def test_the_cli_runs_a_procedural_queue(tmp_path, out_dir, config_file, capsys)
     assert capsys.readouterr().out.splitlines()[-1] == "1 failed, 1 ok"
 
     assert main(args) == 1  # again: P01 is done, P03 is retried and fails again
+    assert "P01: already ok, frozen, skipped" in capsys.readouterr().out
+
+    # Development: not frozen, but ok in the wanted sky mode still counts as done.
+    assert main([*args, "--force"]) == 1
     assert "P01: already ok, skipped" in capsys.readouterr().out
 
 

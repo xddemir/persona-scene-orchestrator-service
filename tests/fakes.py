@@ -118,7 +118,12 @@ def make_client(pegasus: FakePegasus, **config) -> SlurmImageGenClient:
     )
 
 
-def make_pipeline(client: SlurmImageGenClient, out_dir) -> ScenePipeline:
+def make_pipeline(
+    client: SlurmImageGenClient, out_dir, *, allow_overwrite: bool = False
+) -> ScenePipeline:
     """A pipeline whose mapper may use candidate places: every place in
     places_v1.yaml is still one."""
-    return ScenePipeline(client, out_dir, mapper=RuleSpecMapper(allow_candidates=True))
+    return ScenePipeline(
+        client, out_dir, mapper=RuleSpecMapper(allow_candidates=True),
+        allow_overwrite=allow_overwrite,
+    )

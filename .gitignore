@@ -1,6 +1,8 @@
 # Generated scenes. Reproducible from persona + seed, so they are outputs, not
 # sources.
 out/
+# Session plans and the order list: study records, not sources.
+study/
 # The scenes made with SceneSpec 0.3 (before the places), kept for the record.
 out_v03/
 
